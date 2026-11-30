@@ -9,12 +9,13 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
+import itertools
 import logging
 import os
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Generator, Iterable
 from functools import partial
-from queue import Empty, Queue, SimpleQueue
+from queue import SimpleQueue
 from threading import Thread
 from typing import TYPE_CHECKING, Any, ParamSpec, Self, TypeVar, TypeVarTuple, Unpack
 from warnings import warn
@@ -23,6 +24,14 @@ from typing_extensions import Sentinel, deprecated
 
 from .context import contextmanager
 from .cursor import Cursor
+
+
+# TODO: use itertools.batched after dropping p3.11
+def _batched(iterable: Iterable[_T], n: int) -> Generator[tuple[_T, ...]]:
+    iterator = iter(iterable)
+    while batch := tuple(itertools.islice(iterator, n)):
+        yield batch
+
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -239,6 +248,11 @@ class Connection:
             future = self.stop()
             if future:
                 await future
+
+            if self._thread.is_alive():
+                await asyncio.get_running_loop().run_in_executor(
+                    None, self._thread.join
+                )
 
     @property
     def _conn(self) -> sqlite3.Connection:
@@ -477,7 +491,7 @@ class Connection:
         """
         await self._execute(self._conn.set_authorizer, authorizer_callback)
 
-    async def iterdump(self) -> AsyncIterator[str]:
+    async def iterdump(self, _buffer: int = 10) -> AsyncIterator[str]:
         """Return an async iterator to dump the database in SQL text format.
 
         Example::
@@ -486,37 +500,24 @@ class Connection:
                 ...
 
         """
-        dump_queue: Queue = Queue()
 
         def dumper():
-            try:
-                for line in self._conn.iterdump():
-                    dump_queue.put_nowait(line)
-                dump_queue.put_nowait(None)
+            iterator = iter(_batched(self._conn.iterdump(), _buffer))
 
-            except Exception:
-                LOG.exception("exception while dumping db")
-                dump_queue.put_nowait(None)
-                raise
+            def get_next() -> tuple[str, ...] | None:
+                return next(iterator, None)
 
-        fut = self._execute(dumper)
-        task = asyncio.ensure_future(fut)
+            return get_next
+
+        get_next_batch = await self._execute(dumper)
 
         while True:
-            try:
-                line: str | None = dump_queue.get_nowait()
-                if line is None:
-                    break
+            lines = await self._execute(get_next_batch)
+            if lines is None:
+                return
+
+            for line in lines:
                 yield line
-
-            except Empty:
-                if task.done():
-                    LOG.warning("iterdump completed unexpectedly")
-                    break
-
-                await asyncio.sleep(0.01)
-
-        await task
 
     async def backup(
         self,
