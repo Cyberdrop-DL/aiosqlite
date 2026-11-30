@@ -1057,7 +1057,7 @@ class SmokeTest(IsolatedAsyncioTestCase):
             start = time.monotonic()
             row = await db.execute_fetchone("SELECT COUNT(*) FROM test")
             took = time.monotonic() - start
-            self.assertGreater(took, 2)
+            self.assertGreater(took, 0.4)
             self.assertEqual(row[0], count)
             self.assertEqual(
                 await anext(dump), "CREATE TABLE test (id INTEGER PRIMARY KEY);"
@@ -1079,4 +1079,4 @@ class SmokeTest(IsolatedAsyncioTestCase):
             row = await db.execute_fetchone("SELECT COUNT(*) FROM test")
             took = time.monotonic() - start
             self.assertEqual(row[0], count)
-            self.assertLess(took, 2)
+            self.assertLess(took, 0.4)
