@@ -1010,3 +1010,52 @@ class SmokeTest(IsolatedAsyncioTestCase):
                 assert row is not None
 
         self.assertEqual(row[0], 1)
+
+    async def test_iterdump_empty(self) -> None:
+        async with aiosqlite.connect(":memory:") as db:
+            dump = [line async for line in db.iterdump()]
+
+        self.assertEqual(
+            dump,
+            [
+                "BEGIN TRANSACTION;",
+                "COMMIT;",
+            ],
+        )
+
+    async def test_iterdump_buffer(self) -> None:
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+            await db.executemany(
+                "INSERT INTO test VALUES (?)",
+                [(i,) for i in range(25)],
+            )
+
+            default = [line async for line in db.iterdump()]
+            buffer_1 = [line async for line in db.iterdump(_buffer=1)]
+            buffer_5 = [line async for line in db.iterdump(_buffer=5)]
+            buffer_100 = [line async for line in db.iterdump(_buffer=100)]
+
+        self.assertEqual(default, buffer_1)
+        self.assertEqual(default, buffer_5)
+        self.assertEqual(default, buffer_100)
+
+    async def test_iterdump_does_not_block_other_operations_between_iterations(
+        self,
+    ) -> None:
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+            await db.executemany(
+                "INSERT INTO test VALUES (?)",
+                [(i,) for i in range(25)],
+            )
+
+            dump = db.iterdump(_buffer=1)
+
+            self.assertEqual(await anext(dump), "BEGIN TRANSACTION;")
+
+            row = await db.execute_fetchone("SELECT COUNT(*) FROM test")
+            self.assertEqual(row[0], 25)
+            self.assertEqual(
+                await anext(dump), "CREATE TABLE test (id INTEGER PRIMARY KEY);"
+            )
