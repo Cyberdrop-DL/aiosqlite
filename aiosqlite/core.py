@@ -13,7 +13,7 @@ import itertools
 import logging
 import os
 import sqlite3
-from collections.abc import AsyncIterator, Callable, Generator, Iterable
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable
 from functools import partial
 from queue import SimpleQueue
 from threading import Thread
@@ -24,14 +24,6 @@ from typing_extensions import Sentinel, deprecated
 
 from .context import contextmanager
 from .cursor import Cursor
-
-
-# TODO: use itertools.batched after dropping p3.11
-def _batched(iterable: Iterable[_T], n: int) -> Generator[tuple[_T, ...]]:
-    iterator = iter(iterable)
-    while batch := tuple(itertools.islice(iterator, n)):
-        yield batch
-
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -56,6 +48,24 @@ _STOP_RUNNING_SENTINEL = Sentinel("_STOP_RUNNING_SENTINEL")
 _Msg = tuple[asyncio.Future | None, Callable[[], Any], contextvars.Context]
 _TxQueue = SimpleQueue[_Msg]
 _Ts = TypeVarTuple("_Ts")
+
+
+# TODO: use itertools.batched after dropping p3.11
+def _batched(iterable: Iterable[_T], n: int) -> Generator[tuple[_T, ...]]:
+    iterator = iter(iterable)
+    while batch := tuple(itertools.islice(iterator, n)):
+        yield batch
+
+
+async def _queue_consumer(queue: asyncio.Queue[_T | None]) -> AsyncGenerator[_T]:
+    while True:
+        result = await queue.get()
+        try:
+            if result is None:
+                return
+            yield result
+        finally:
+            queue.task_done()
 
 
 def _set_result(fut: asyncio.Future, result: Any) -> None:
@@ -491,33 +501,62 @@ class Connection:
         """
         await self._execute(self._conn.set_authorizer, authorizer_callback)
 
-    async def iterdump(self, _buffer: int = 10) -> AsyncIterator[str]:
-        """Return an async iterator to dump the database in SQL text format.
+    async def iterdump(self, _buffer: int = 10) -> AsyncGenerator[str]:  # noqa: C901
+        """Return an async generator to dump the database in SQL text format.
+
+        Any other operation is blocked until the generator is closed
 
         Example::
 
-            async for line in db.iterdump():
-                ...
+            async with contexlib.aclosing(db.iterdump()) as dump:
+                async for line in dump:
+                    ...
 
         """
 
-        def dumper():
-            iterator = iter(_batched(self._conn.iterdump(), _buffer))
+        shutdown: bool = False  # TODO: use queue.shutdown() on p3.13
+        queue: asyncio.Queue[tuple[str, ...] | None] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
 
-            def get_next() -> tuple[str, ...] | None:
-                return next(iterator, None)
+        async def put(lines: tuple[str, ...] | None) -> bool:
+            if shutdown:
+                return True
+            queue.put_nowait(lines)
+            return False
 
-            return get_next
+        def put_thread_safe(lines: tuple[str, ...] | None) -> bool:
+            return asyncio.run_coroutine_threadsafe(put(lines), loop).result()
 
-        get_next_batch = await self._execute(dumper)
+        def dumper() -> None:
+            try:
+                for lines in _batched(self._conn.iterdump(), _buffer):
+                    should_stop = put_thread_safe(lines)
+                    if should_stop:
+                        return
 
-        while True:
-            lines = await self._execute(get_next_batch)
-            if lines is None:
-                return
+            except Exception:
+                LOG.exception("exception while dumping db")
+                raise
 
-            for line in lines:
-                yield line
+            finally:
+                try:
+                    put_thread_safe(None)
+                except RuntimeError:
+                    if loop.is_running():
+                        raise
+
+        dumper_task = asyncio.create_task(self._execute(dumper))
+        consumer = _queue_consumer(queue)
+
+        try:
+            async for lines in consumer:
+                for line in lines:
+                    yield line
+
+        finally:
+            shutdown = True
+            await consumer.aclose()
+            await dumper_task
 
     async def backup(
         self,

@@ -7,6 +7,7 @@ import itertools
 import logging
 import sqlite3
 import sys
+import time
 from collections.abc import Iterable
 from contextvars import ContextVar
 from pathlib import Path
@@ -1040,22 +1041,42 @@ class SmokeTest(IsolatedAsyncioTestCase):
         self.assertEqual(default, buffer_5)
         self.assertEqual(default, buffer_100)
 
-    async def test_iterdump_does_not_block_other_operations_between_iterations(
-        self,
-    ) -> None:
+    async def test_iterdump_blocks_other_operations_until_done(self) -> None:
+        count = 2500
         async with aiosqlite.connect(":memory:") as db:
             await db.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
             await db.executemany(
                 "INSERT INTO test VALUES (?)",
-                [(i,) for i in range(25)],
+                [(i,) for i in range(count)],
             )
 
             dump = db.iterdump(_buffer=1)
 
             self.assertEqual(await anext(dump), "BEGIN TRANSACTION;")
 
+            start = time.monotonic()
             row = await db.execute_fetchone("SELECT COUNT(*) FROM test")
-            self.assertEqual(row[0], 25)
+            took = time.monotonic() - start
+            self.assertGreater(took, 2)
+            self.assertEqual(row[0], count)
             self.assertEqual(
                 await anext(dump), "CREATE TABLE test (id INTEGER PRIMARY KEY);"
             )
+
+    async def test_iterdump_does_not_block_other_operations_after_closed(self) -> None:
+        count = 2500
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+            await db.executemany(
+                "INSERT INTO test VALUES (?)",
+                [(i,) for i in range(count)],
+            )
+
+            async with contextlib.aclosing(db.iterdump(_buffer=1)) as dump:
+                self.assertEqual(await anext(dump), "BEGIN TRANSACTION;")
+
+            start = time.monotonic()
+            row = await db.execute_fetchone("SELECT COUNT(*) FROM test")
+            took = time.monotonic() - start
+            self.assertEqual(row[0], count)
+            self.assertLess(took, 2)
