@@ -3,7 +3,6 @@
 
 """asyncio bridge to the standard sqlite3 module"""
 
-import importlib.metadata
 from sqlite3 import (
     DatabaseError,
     Error,
@@ -21,7 +20,7 @@ from sqlite3 import (
 )
 
 __author__ = "Amethyst Reese"
-__version__ = importlib.metadata.version("aiosqlite")
+__version__ = "0.23.0.cdl"
 
 from .core import Connection, Cursor, connect
 
