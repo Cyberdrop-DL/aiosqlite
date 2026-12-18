@@ -138,13 +138,19 @@ class Connection:
         connector: Callable[[], sqlite3.Connection],
         iter_chunk_size: int,
         loop: asyncio.AbstractEventLoop | None = None,
+        *,
+        thread_name: str | None = None,
     ) -> None:
         self._running = True
         self._connection: sqlite3.Connection | None = None
         self._connector = connector
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
-        self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+        self._thread = Thread(
+            target=_connection_worker_thread,
+            name=thread_name,
+            args=(self._tx,),
+        )
         self._cache: ConnectionCache
 
         if loop is not None:
