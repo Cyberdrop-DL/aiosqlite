@@ -306,6 +306,10 @@ class Connection:
         with contextlib.closing(self._conn.execute(sql, parameters)) as cursor:
             return cursor.fetchone()
 
+    def _execute_and_close(self, sql: str, parameters: Parameters) -> sqlite3.Cursor:
+        with contextlib.closing(self._conn.execute(sql, parameters)) as cursor:
+            return cursor
+
     @contextmanager
     async def cursor(self) -> Cursor:
         """Create an aiosqlite cursor wrapping a sqlite3 cursor object."""
@@ -363,6 +367,15 @@ class Connection:
     async def executescript(self, sql_script: str) -> Cursor:
         """Helper to create a cursor and execute a user script."""
         cursor = await self._execute(self._conn.executescript, sql_script)
+        return Cursor(self, cursor)
+
+    @contextmanager
+    async def execute_and_close(
+        self, sql: str, parameters: Parameters | None = None
+    ) -> Cursor:
+        if parameters is None:
+            parameters = ()
+        cursor = await self._execute(self._execute_and_close, sql, parameters)
         return Cursor(self, cursor)
 
     async def interrupt(self) -> None:
